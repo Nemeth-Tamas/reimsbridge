@@ -130,15 +130,26 @@ fn transfer_bundle(
                 );
             }
         }
-        Direction::MacToWindows => {
-            if let Some(sequence) = clipboard::write_bundle_checked(&bundle, counters.windows)? {
+        Direction::MacToWindows => match clipboard::write_bundle_checked(&bundle, counters.windows)
+        {
+            Ok(Some(sequence)) => {
                 engine.record_windows_write(counters, sequence);
                 println!(
                     "[WATCH] macOS -> Windows clipboard bundle: {} bytes",
                     bundle.byte_len()
                 );
             }
-        }
+            Ok(None) => {}
+            Err(error) if error.is::<clipboard::ClipboardBusy>() => return Err(error),
+            Err(error) => {
+                eprintln!("[WATCH] macOS -> Windows clipboard bundle failed: {error}");
+                if let Some(partial) = error.downcast_ref::<clipboard::IncompleteBundleWrite>() {
+                    engine.record_windows_write(counters, partial.sequence);
+                } else {
+                    skip_if_current(session, engine, counters)?;
+                }
+            }
+        },
     }
 
     Ok(true)
@@ -1081,8 +1092,12 @@ pub fn run_until_stopped(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        if poll_once(session, &mut engine, options)? == Some(Decision::Baseline) {
-            on_active();
+        match poll_once(session, &mut engine, options) {
+            Ok(Some(Decision::Baseline)) => on_active(),
+            Ok(_) => {}
+            // Keep the current baseline and try again on the next poll.
+            Err(error) if error.is::<clipboard::ClipboardBusy>() => {}
+            Err(error) => return Err(error),
         }
 
         thread::sleep(POLL_INTERVAL);

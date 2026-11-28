@@ -9,6 +9,8 @@ use clipboard_win::{
     register_format, seq_num,
 };
 use std::error::Error;
+use std::fmt;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BUSY};
 
 const EXCLUDED_FORMATS: &[&str] = &[
     "ExcludeClipboardContentFromMonitorProcessing",
@@ -29,6 +31,27 @@ fn sequence_number() -> Result<u32, Box<dyn Error>> {
     seq_num()
         .map(|number| number.get())
         .ok_or_else(|| "Clipboard sequence number unavailable".into())
+}
+
+#[derive(Debug)]
+pub struct ClipboardBusy;
+
+impl fmt::Display for ClipboardBusy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Windows clipboard is busy")
+    }
+}
+
+impl Error for ClipboardBusy {}
+
+fn open_clipboard() -> Result<Clipboard, Box<dyn Error>> {
+    match Clipboard::new_attempts(10) {
+        Ok(guard) => Ok(guard),
+        Err(error) if matches!(error.raw_code() as u32, ERROR_ACCESS_DENIED | ERROR_BUSY) => {
+            Err(ClipboardBusy.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn has_excluded_format() -> Result<bool, Box<dyn Error>> {
@@ -120,7 +143,9 @@ pub fn read_for_sync() -> Result<ReadOutcome, Box<dyn Error>> {
         return Ok(ReadOutcome::Unavailable);
     }
 
-    let result = get_clipboard(formats::Unicode);
+    let _guard = open_clipboard()?;
+    let mut text = String::new();
+    let result = formats::Unicode.read_clipboard(&mut text);
 
     let Some(after) = metadata_checked()? else {
         return Ok(ReadOutcome::Changed);
@@ -130,7 +155,7 @@ pub fn read_for_sync() -> Result<ReadOutcome, Box<dyn Error>> {
         return Ok(ReadOutcome::Changed);
     }
 
-    let text: String = result?;
+    result?;
 
     if validate_text(&text).is_err() {
         return Ok(ReadOutcome::Unavailable);
@@ -140,8 +165,6 @@ pub fn read_for_sync() -> Result<ReadOutcome, Box<dyn Error>> {
 }
 
 fn verify_written_text(expected: &str) -> Result<u32, Box<dyn Error>> {
-    let _guard = Clipboard::new_attempts(10)?;
-
     let before = sequence_number()?;
 
     let mut received = String::new();
@@ -167,7 +190,7 @@ pub fn write_text_checked(
 ) -> Result<Option<u32>, Box<dyn Error>> {
     validate_text(text)?;
 
-    let guard = Clipboard::new_attempts(10)?;
+    let _guard = open_clipboard()?;
 
     let before = sequence_number()?;
 
@@ -176,8 +199,6 @@ pub fn write_text_checked(
     }
 
     formats::Unicode.write_clipboard(&text)?;
-
-    drop(guard);
 
     let written_sequence = verify_written_text(text)?;
 
@@ -220,7 +241,7 @@ fn bounded_raw(format: u32, limit: usize) -> Vec<u8> {
 
 pub fn read_bundle(expected_sequence: u32) -> Result<ReadOutcome<ClipboardBundle>, Box<dyn Error>> {
     let native_formats = ExtendedFormats::get()?;
-    let guard = Clipboard::new_attempts(10)?;
+    let guard = open_clipboard()?;
     if sequence_number()? != expected_sequence {
         return Ok(ReadOutcome::Changed);
     }
@@ -295,6 +316,24 @@ pub fn read_bundle(expected_sequence: u32) -> Result<ReadOutcome<ClipboardBundle
     }
 }
 
+#[derive(Debug)]
+pub struct IncompleteBundleWrite {
+    pub sequence: u32,
+    error: clipboard_win::ErrorCode,
+}
+
+impl fmt::Display for IncompleteBundleWrite {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Windows clipboard bundle was only partially written: {}",
+            self.error
+        )
+    }
+}
+
+impl Error for IncompleteBundleWrite {}
+
 pub fn write_bundle_checked(
     bundle: &ClipboardBundle,
     expected_sequence: u32,
@@ -310,33 +349,33 @@ pub fn write_bundle_checked(
         rtf.push(0);
     }
 
-    let guard = Clipboard::new_attempts(10)?;
+    let _guard = open_clipboard()?;
     if sequence_number()? != expected_sequence {
         return Ok(None);
     }
 
     raw::empty()?;
-    if !rtf.is_empty() {
-        raw::set_without_clear(native_formats.rtf, &rtf)?;
-    }
-    if !bundle.html.is_empty() {
-        raw::set_html_with(native_formats.html, &bundle.html, NoClear)?;
-    }
-    if let Some(dib) = dib {
-        raw::set_without_clear(native_formats.png, &bundle.png)?;
-        raw::set_without_clear(formats::CF_DIBV5, &dib)?;
-    }
-    if !bundle.text.is_empty() {
-        raw::set_string_with(&bundle.text, NoClear)?;
-    }
-    drop(guard);
+    let result = (|| {
+        if !bundle.text.is_empty() {
+            raw::set_string_with(&bundle.text, NoClear)?;
+        }
+        if !rtf.is_empty() {
+            raw::set_without_clear(native_formats.rtf, &rtf)?;
+        }
+        if !bundle.html.is_empty() {
+            raw::set_html_with(native_formats.html, &bundle.html, NoClear)?;
+        }
+        if let Some(dib) = dib {
+            raw::set_without_clear(native_formats.png, &bundle.png)?;
+            raw::set_without_clear(formats::CF_DIBV5, &dib)?;
+        }
+        Ok(())
+    })();
 
-    let written_sequence = sequence_number()?;
-    if !matches!(read_bundle(written_sequence)?, ReadOutcome::Data(received) if received == *bundle)
-    {
-        return Err("Windows clipboard bundle write could not be verified".into());
-    }
-    Ok(Some(written_sequence))
+    // Attribute the successful native writes before another app can replace them.
+    let sequence = sequence_number()?;
+    result.map_err(|error| IncompleteBundleWrite { sequence, error })?;
+    Ok(Some(sequence))
 }
 
 pub fn read_files(
@@ -502,8 +541,11 @@ pub fn self_test() -> Result<(), Box<dyn Error>> {
 
     let replacement_sequence = sequence_number()?;
 
-    if verify_written_text(SECOND_FIXTURE).is_ok() {
-        return Err("Replaced clipboard incorrectly attributed to previous write".into());
+    {
+        let _guard = open_clipboard()?;
+        if verify_written_text(SECOND_FIXTURE).is_ok() {
+            return Err("Replaced clipboard incorrectly attributed to previous write".into());
+        }
     }
 
     println!("[CLIPBOARD] External replacement detected: PASS");
@@ -519,6 +561,24 @@ pub fn self_test() -> Result<(), Box<dyn Error>> {
     }
 
     println!("[CLIPBOARD] External replacement preserved: PASS");
+    let bundle = ClipboardBundle {
+        text: String::from("Rich clipboard fixture"),
+        rtf: br"{\rtf1\ansi Rich clipboard fixture}".to_vec(),
+        html: String::from("<strong>Rich clipboard fixture</strong>"),
+        ..ClipboardBundle::default()
+    };
+    let sequence = write_bundle_checked(&bundle, sequence_number()?)?
+        .ok_or("Current-sequence bundle write was unexpectedly rejected")?;
+    if sequence_number()? != sequence
+        || !matches!(read_bundle(sequence)?, ReadOutcome::Data(received) if received == bundle)
+    {
+        return Err("Bundle write attribution or round trip failed".into());
+    }
+    write_text(REPLACEMENT_FIXTURE)?;
+    if write_bundle_checked(&bundle, sequence)?.is_some() || read_text()? != REPLACEMENT_FIXTURE {
+        return Err("Stale bundle write did not preserve the newer copy".into());
+    }
+    println!("[CLIPBOARD] Bundle write attribution and newer copy preservation: PASS");
     println!("[CLIPBOARD] All counter-aware write tests: PASS");
 
     Ok(())
